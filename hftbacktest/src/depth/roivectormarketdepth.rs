@@ -16,24 +16,37 @@ pub struct ROIVectorMarketDepth {
     pub tick_size: f64,
     pub lot_size: f64,
     pub timestamp: i64,
-    pub ask_depth: Vec<f64>,
-    pub bid_depth: Vec<f64>,
-    pub best_bid_tick: i64,
-    pub best_ask_tick: i64,
-    pub low_bid_tick: i64,
-    pub high_ask_tick: i64,
-    pub roi_ub: i64,
-    pub roi_lb: i64,
+    ask_depth: Vec<f64>,
+    bid_depth: Vec<f64>,
+    best_bid_tick: i64,
+    best_ask_tick: i64,
+    low_bid_tick: i64,
+    high_ask_tick: i64,
+    roi_ub: i64,
+    roi_lb: i64,
     pub orders: HashMap<OrderId, L3Order>,
 }
 
 #[inline(always)]
 fn depth_below(depth: &[f64], start: i64, end: i64, roi_lb: i64, roi_ub: i64) -> i64 {
-    let start = (start.min(roi_ub) - roi_lb) as usize;
-    let end = (end.max(roi_lb) - roi_lb) as usize;
-    for t in (end..start).rev() {
-        if unsafe { *depth.get_unchecked(t) } > 0f64 {
-            return t as i64 + roi_lb;
+    if start <= roi_lb || end > roi_ub {
+        return INVALID_MIN;
+    }
+    let max_tick = start.saturating_sub(1).min(roi_ub);
+    let min_tick = end.max(roi_lb);
+    if min_tick > max_tick {
+        return INVALID_MIN;
+    }
+    let end_idx = (min_tick - roi_lb) as usize;
+    let start_idx = ((max_tick - roi_lb) as usize)
+        .saturating_add(1)
+        .min(depth.len());
+    if end_idx >= start_idx {
+        return INVALID_MIN;
+    }
+    for (offset, &qty) in depth[end_idx..start_idx].iter().enumerate().rev() {
+        if qty > 0f64 {
+            return (end_idx + offset) as i64 + roi_lb;
         }
     }
     INVALID_MIN
@@ -41,11 +54,24 @@ fn depth_below(depth: &[f64], start: i64, end: i64, roi_lb: i64, roi_ub: i64) ->
 
 #[inline(always)]
 fn depth_above(depth: &[f64], start: i64, end: i64, roi_lb: i64, roi_ub: i64) -> i64 {
-    let start = (start.max(roi_lb) - roi_lb) as usize;
-    let end = (end.min(roi_ub) - roi_lb) as usize;
-    for t in (start + 1)..(end + 1) {
-        if unsafe { *depth.get_unchecked(t) } > 0f64 {
-            return t as i64 + roi_lb;
+    if start >= roi_ub || end < roi_lb {
+        return INVALID_MAX;
+    }
+    let min_tick = start.saturating_add(1).max(roi_lb);
+    let max_tick = end.min(roi_ub);
+    if min_tick > max_tick {
+        return INVALID_MAX;
+    }
+    let start_idx = (min_tick - roi_lb) as usize;
+    let end_idx = ((max_tick - roi_lb) as usize)
+        .saturating_add(1)
+        .min(depth.len());
+    if start_idx >= end_idx {
+        return INVALID_MAX;
+    }
+    for (offset, &qty) in depth[start_idx..end_idx].iter().enumerate() {
+        if qty > 0f64 {
+            return (start_idx + offset) as i64 + roi_lb;
         }
     }
     INVALID_MAX
@@ -56,7 +82,11 @@ impl ROIVectorMarketDepth {
     pub fn new(tick_size: f64, lot_size: f64, roi_lb: f64, roi_ub: f64) -> Self {
         let roi_lb = (roi_lb / tick_size).round() as i64;
         let roi_ub = (roi_ub / tick_size).round() as i64;
-        let roi_range = (roi_ub + 1 - roi_lb) as usize;
+        assert!(roi_ub >= roi_lb, "roi_ub must be >= roi_lb");
+        let roi_range = usize::try_from(roi_ub.abs_diff(roi_lb))
+            .ok()
+            .and_then(|diff| diff.checked_add(1))
+            .expect("ROI range overflow");
         Self {
             tick_size,
             lot_size,
@@ -276,25 +306,21 @@ impl L2MarketDepth for ROIVectorMarketDepth {
                 if clear_upto_price.is_finite() {
                     let clear_upto = (clear_upto_price / self.tick_size).round() as i64;
                     if self.best_bid_tick != INVALID_MIN {
-                        let from = (clear_upto - self.roi_lb).max(0);
-                        let to = self.best_bid_tick + 1 - self.roi_lb;
-                        for t in from..to {
-                            unsafe {
-                                *self.bid_depth.get_unchecked_mut(t as usize) = 0.0;
-                            }
+                        let from = clear_upto.saturating_sub(self.roi_lb).max(0) as usize;
+                        let to = self
+                            .best_bid_tick
+                            .saturating_sub(self.roi_lb)
+                            .saturating_add(1)
+                            .clamp(0, self.bid_depth.len() as i64)
+                            as usize;
+                        if from < to {
+                            self.bid_depth[from..to].fill(0.0);
                         }
                     }
                     let low_bid_tick = if self.low_bid_tick == INVALID_MAX {
                         self.roi_lb
                     } else {
                         self.low_bid_tick
-                    };
-                    let clear_upto = if clear_upto - 1 < self.roi_lb {
-                        self.roi_lb
-                    } else if clear_upto - 1 > self.roi_ub {
-                        self.roi_ub
-                    } else {
-                        clear_upto - 1
                     };
                     self.best_bid_tick = depth_below(
                         &self.bid_depth,
@@ -304,7 +330,7 @@ impl L2MarketDepth for ROIVectorMarketDepth {
                         self.roi_ub,
                     );
                 } else {
-                    self.bid_depth.iter_mut().for_each(|q| *q = 0.0);
+                    self.bid_depth.fill(0.0);
                     self.best_bid_tick = INVALID_MIN;
                 }
                 if self.best_bid_tick == INVALID_MIN {
@@ -315,25 +341,20 @@ impl L2MarketDepth for ROIVectorMarketDepth {
                 if clear_upto_price.is_finite() {
                     let clear_upto = (clear_upto_price / self.tick_size).round() as i64;
                     if self.best_ask_tick != INVALID_MAX {
-                        let from = self.best_ask_tick - self.roi_lb;
-                        let to = (clear_upto + 1 - self.roi_ub).min(self.ask_depth.len() as i64);
-                        for t in from..to {
-                            unsafe {
-                                *self.ask_depth.get_unchecked_mut(t as usize) = 0.0;
-                            }
+                        let from = self.best_ask_tick.saturating_sub(self.roi_lb).max(0) as usize;
+                        let to = clear_upto
+                            .saturating_sub(self.roi_lb)
+                            .saturating_add(1)
+                            .clamp(0, self.ask_depth.len() as i64)
+                            as usize;
+                        if from < to {
+                            self.ask_depth[from..to].fill(0.0);
                         }
                     }
                     let high_ask_tick = if self.high_ask_tick == INVALID_MIN {
                         self.roi_ub
                     } else {
                         self.high_ask_tick
-                    };
-                    let clear_upto = if clear_upto + 1 < self.roi_lb {
-                        self.roi_lb
-                    } else if clear_upto + 1 > self.roi_ub {
-                        self.roi_ub
-                    } else {
-                        clear_upto + 1
                     };
                     self.best_ask_tick = depth_above(
                         &self.ask_depth,
@@ -343,7 +364,7 @@ impl L2MarketDepth for ROIVectorMarketDepth {
                         self.roi_ub,
                     );
                 } else {
-                    self.ask_depth.iter_mut().for_each(|q| *q = 0.0);
+                    self.ask_depth.fill(0.0);
                     self.best_ask_tick = INVALID_MAX;
                 }
                 if self.best_ask_tick == INVALID_MAX {
@@ -805,7 +826,10 @@ impl L3MarketDepth for ROIVectorMarketDepth {
 #[cfg(test)]
 mod tests {
     use crate::{
-        depth::{INVALID_MAX, INVALID_MIN, L3MarketDepth, MarketDepth, ROIVectorMarketDepth},
+        depth::{
+            INVALID_MAX, INVALID_MIN, L2MarketDepth, L3MarketDepth, MarketDepth,
+            ROIVectorMarketDepth,
+        },
         types::Side,
     };
 
@@ -1028,5 +1052,46 @@ mod tests {
         assert_eq!(depth.best_ask_tick(), 5001);
         assert_eq_qty!(depth.ask_qty_at_tick(4981), 0.0, lot_size);
         assert_eq_qty!(depth.ask_qty_at_tick(5002), 0.002, lot_size);
+    }
+
+    #[test]
+    fn test_clear_depth_bounds_and_boundary_ticks() {
+        // Empty book with out-of-ROI / in-ROI clear prices must not overflow or read OOB.
+        let mut depth = ROIVectorMarketDepth::new(0.1, 0.01, 100.0, 200.0);
+        depth.clear_depth(Side::Buy, 50.0);
+        assert_eq!(depth.best_bid_tick(), INVALID_MIN);
+        depth.clear_depth(Side::Sell, 150.0);
+        assert_eq!(depth.best_ask_tick(), INVALID_MAX);
+
+        // Buy clear_depth clears clear_upto inclusively and keeps clear_upto - 1.
+        depth.update_bid_depth(100.4, 2.0, 1);
+        depth.update_bid_depth(100.5, 3.0, 2);
+        depth.clear_depth(Side::Buy, 100.5);
+        assert_eq!(depth.best_bid_tick(), 1004);
+        assert_eq!(depth.bid_qty_at_tick(1005), 0.0);
+        assert_eq!(depth.bid_qty_at_tick(1004), 2.0);
+
+        // Sell clear_depth clears clear_upto inclusively and keeps clear_upto + 1.
+        depth.update_ask_depth(101.0, 4.0, 3);
+        depth.update_ask_depth(101.1, 5.0, 4);
+        depth.clear_depth(Side::Sell, 101.0);
+        assert_eq!(depth.best_ask_tick(), 1011);
+        assert_eq!(depth.ask_qty_at_tick(1010), 0.0);
+        assert_eq!(depth.ask_qty_at_tick(1011), 5.0);
+
+        // L3 orders added outside ROI must not cause OOB writes on clear_depth.
+        depth.add_buy_order(1, 250.0, 1.0, 5).unwrap();
+        depth.clear_depth(Side::Buy, 100.0);
+        assert_eq!(depth.best_bid_tick(), INVALID_MIN);
+
+        depth.add_sell_order(2, 50.0, 1.0, 6).unwrap();
+        depth.clear_depth(Side::Sell, 200.0);
+        assert_eq!(depth.best_ask_tick(), INVALID_MAX);
+    }
+
+    #[test]
+    #[should_panic(expected = "roi_ub must be >= roi_lb")]
+    fn test_new_rejects_inverted_roi() {
+        let _ = ROIVectorMarketDepth::new(0.1, 0.01, 200.0, 100.0);
     }
 }
