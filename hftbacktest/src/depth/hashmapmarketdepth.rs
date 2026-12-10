@@ -975,4 +975,34 @@ mod tests {
         assert_eq!(depth.best_bid_tick(), INVALID_MIN);
         assert_eq!(depth.best_ask_tick(), 401);
     }
+
+    #[test]
+    fn test_l3_two_crossing_bids_uncrosses_only_after_last_delete() {
+        let lot_size = 1.0;
+        let mut depth = HashMapMarketDepth::new(0.25, lot_size);
+
+        depth.add_buy_order(1, 99.75, 5.0, 1).unwrap();
+        depth.add_sell_order(2, 100.00, 5.0, 2).unwrap();
+        depth.add_sell_order(3, 100.25, 5.0, 3).unwrap();
+
+        depth.add_buy_order(4, 100.25, 2.0, 4).unwrap();
+        depth.add_buy_order(5, 100.25, 3.0, 5).unwrap();
+        assert_eq!(depth.best_bid_tick(), 401);
+        assert_eq!(depth.best_ask_tick(), INVALID_MAX);
+
+        depth.delete_order(2, 6).unwrap();
+        assert_eq!(depth.best_bid_tick(), 401);
+        assert_eq!(depth.best_ask_tick(), INVALID_MAX);
+
+        // One crossing bid still remains at 100.25, so the 100.25 ask must stay out of the BBO.
+        depth.delete_order(4, 7).unwrap();
+        assert_eq!(depth.best_bid_tick(), 401);
+        assert_eq!(depth.best_ask_tick(), INVALID_MAX);
+
+        // Removing the second crossing bid restores the resting 100.25 ask with all 5 lots.
+        depth.delete_order(5, 8).unwrap();
+        assert_eq!(depth.best_bid_tick(), 399);
+        assert_eq!(depth.best_ask_tick(), 401);
+        assert_eq!(depth.best_ask_qty(), 5.0);
+    }
 }
