@@ -28,11 +28,27 @@ pub struct HashMapMarketDepth {
     pub best_ask_tick: i64,
     pub low_bid_tick: i64,
     pub high_ask_tick: i64,
+    high_bid_tick: i64,
+    low_ask_tick: i64,
     pub orders: HashMap<OrderId, L3Order>,
 }
 
 #[inline(always)]
 fn depth_below(depth: &HashMap<i64, f64>, start: i64, end: i64) -> i64 {
+    if depth.is_empty() || start <= end {
+        return INVALID_MIN;
+    }
+    if start == INVALID_MAX
+        || end == INVALID_MIN
+        || (start as i128 - end as i128) > (depth.len() as i128 * 4)
+    {
+        return depth
+            .iter()
+            .filter(|&(&t, &qty)| qty > 0f64 && t >= end && t < start)
+            .map(|(&t, _)| t)
+            .max()
+            .unwrap_or(INVALID_MIN);
+    }
     for t in (end..start).rev() {
         if *depth.get(&t).unwrap_or(&0f64) > 0f64 {
             return t;
@@ -43,6 +59,20 @@ fn depth_below(depth: &HashMap<i64, f64>, start: i64, end: i64) -> i64 {
 
 #[inline(always)]
 fn depth_above(depth: &HashMap<i64, f64>, start: i64, end: i64) -> i64 {
+    if depth.is_empty() || start >= end {
+        return INVALID_MAX;
+    }
+    if start == INVALID_MIN
+        || end == INVALID_MAX
+        || (end as i128 - start as i128) > (depth.len() as i128 * 4)
+    {
+        return depth
+            .iter()
+            .filter(|&(&t, &qty)| qty > 0f64 && t > start && t <= end)
+            .map(|(&t, _)| t)
+            .min()
+            .unwrap_or(INVALID_MAX);
+    }
     for t in (start + 1)..(end + 1) {
         if *depth.get(&t).unwrap_or(&0f64) > 0f64 {
             return t;
@@ -64,7 +94,98 @@ impl HashMapMarketDepth {
             best_ask_tick: INVALID_MAX,
             low_bid_tick: INVALID_MAX,
             high_ask_tick: INVALID_MIN,
+            high_bid_tick: INVALID_MIN,
+            low_ask_tick: INVALID_MAX,
             orders: HashMap::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn restore_crossed_asks(&mut self) {
+        if self.low_ask_tick < self.best_ask_tick {
+            if self.low_ask_tick > self.best_bid_tick {
+                self.best_ask_tick = self.low_ask_tick;
+            } else {
+                let upper = self.best_ask_tick.min(self.high_ask_tick);
+                self.best_ask_tick = depth_above(&self.ask_depth, self.best_bid_tick, upper);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn restore_crossed_bids(&mut self) {
+        if self.high_bid_tick > self.best_bid_tick {
+            if self.high_bid_tick < self.best_ask_tick {
+                self.best_bid_tick = self.high_bid_tick;
+            } else {
+                let lower = self.best_bid_tick.max(self.low_bid_tick);
+                self.best_bid_tick = depth_below(&self.bid_depth, self.best_ask_tick, lower);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn on_bid_added(&mut self, price_tick: i64) {
+        self.low_bid_tick = self.low_bid_tick.min(price_tick);
+        self.high_bid_tick = self.high_bid_tick.max(price_tick);
+        if price_tick > self.best_bid_tick {
+            self.best_bid_tick = price_tick;
+            if self.best_bid_tick >= self.best_ask_tick {
+                self.best_ask_tick =
+                    depth_above(&self.ask_depth, self.best_bid_tick, self.high_ask_tick);
+                self.restore_crossed_bids();
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn on_ask_added(&mut self, price_tick: i64) {
+        self.high_ask_tick = self.high_ask_tick.max(price_tick);
+        self.low_ask_tick = self.low_ask_tick.min(price_tick);
+        if price_tick < self.best_ask_tick {
+            self.best_ask_tick = price_tick;
+            if self.best_bid_tick >= self.best_ask_tick {
+                self.best_bid_tick =
+                    depth_below(&self.bid_depth, self.best_ask_tick, self.low_bid_tick);
+                self.restore_crossed_asks();
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn on_bid_level_removed(&mut self, price_tick: i64) {
+        if price_tick == self.high_bid_tick {
+            self.high_bid_tick =
+                depth_below(&self.bid_depth, self.high_bid_tick, self.low_bid_tick);
+            if self.high_bid_tick == INVALID_MIN {
+                self.low_bid_tick = INVALID_MAX;
+            }
+        }
+        if price_tick == self.best_bid_tick {
+            self.best_bid_tick = if price_tick >= self.high_bid_tick {
+                self.high_bid_tick
+            } else {
+                depth_below(&self.bid_depth, self.best_bid_tick, self.low_bid_tick)
+            };
+            self.restore_crossed_asks();
+        }
+    }
+
+    #[inline(always)]
+    fn on_ask_level_removed(&mut self, price_tick: i64) {
+        if price_tick == self.low_ask_tick {
+            self.low_ask_tick = depth_above(&self.ask_depth, self.low_ask_tick, self.high_ask_tick);
+            if self.low_ask_tick == INVALID_MAX {
+                self.high_ask_tick = INVALID_MIN;
+            }
+        }
+        if price_tick == self.best_ask_tick {
+            self.best_ask_tick = if price_tick <= self.low_ask_tick {
+                self.low_ask_tick
+            } else {
+                depth_above(&self.ask_depth, self.best_ask_tick, self.high_ask_tick)
+            };
+            self.restore_crossed_bids();
         }
     }
 
@@ -111,22 +232,9 @@ impl L2MarketDepth for HashMapMarketDepth {
         }
 
         if qty_lot == 0 {
-            if price_tick == self.best_bid_tick {
-                self.best_bid_tick =
-                    depth_below(&self.bid_depth, self.best_bid_tick, self.low_bid_tick);
-                if self.best_bid_tick == INVALID_MIN {
-                    self.low_bid_tick = INVALID_MAX
-                }
-            }
+            self.on_bid_level_removed(price_tick);
         } else {
-            if price_tick > self.best_bid_tick {
-                self.best_bid_tick = price_tick;
-                if self.best_bid_tick >= self.best_ask_tick {
-                    self.best_ask_tick =
-                        depth_above(&self.ask_depth, self.best_bid_tick, self.high_ask_tick);
-                }
-            }
-            self.low_bid_tick = self.low_bid_tick.min(price_tick);
+            self.on_bid_added(price_tick);
         }
         (
             price_tick,
@@ -166,22 +274,9 @@ impl L2MarketDepth for HashMapMarketDepth {
         }
 
         if qty_lot == 0 {
-            if price_tick == self.best_ask_tick {
-                self.best_ask_tick =
-                    depth_above(&self.ask_depth, self.best_ask_tick, self.high_ask_tick);
-                if self.best_ask_tick == INVALID_MAX {
-                    self.high_ask_tick = INVALID_MIN
-                }
-            }
+            self.on_ask_level_removed(price_tick);
         } else {
-            if price_tick < self.best_ask_tick {
-                self.best_ask_tick = price_tick;
-                if self.best_bid_tick >= self.best_ask_tick {
-                    self.best_bid_tick =
-                        depth_below(&self.bid_depth, self.best_ask_tick, self.low_bid_tick);
-                }
-            }
-            self.high_ask_tick = self.high_ask_tick.max(price_tick);
+            self.on_ask_added(price_tick);
         }
         (
             price_tick,
@@ -198,42 +293,68 @@ impl L2MarketDepth for HashMapMarketDepth {
             Side::Buy => {
                 if clear_upto_price.is_finite() {
                     let clear_upto = (clear_upto_price / self.tick_size).round() as i64;
-                    if self.best_bid_tick != INVALID_MIN {
-                        for t in clear_upto..(self.best_bid_tick + 1) {
-                            if self.bid_depth.contains_key(&t) {
+                    if self.high_bid_tick != INVALID_MIN {
+                        let start = clear_upto.max(self.low_bid_tick);
+                        if (self.high_bid_tick as i128 - start as i128)
+                            > (self.bid_depth.len() as i128 * 4)
+                        {
+                            self.bid_depth.retain(|&t, _| t < start);
+                        } else {
+                            for t in start..(self.high_bid_tick + 1) {
                                 self.bid_depth.remove(&t);
                             }
                         }
                     }
-                    self.best_bid_tick =
-                        depth_below(&self.bid_depth, clear_upto - 1, self.low_bid_tick);
+                    self.high_bid_tick =
+                        depth_below(&self.bid_depth, clear_upto, self.low_bid_tick);
+                    if self.high_bid_tick == INVALID_MIN {
+                        self.low_bid_tick = INVALID_MAX;
+                    }
+                    self.best_bid_tick = if self.high_bid_tick >= self.best_ask_tick {
+                        depth_below(&self.bid_depth, self.best_ask_tick, self.low_bid_tick)
+                    } else {
+                        self.high_bid_tick
+                    };
                 } else {
                     self.bid_depth.clear();
                     self.best_bid_tick = INVALID_MIN;
-                }
-                if self.best_bid_tick == INVALID_MIN {
+                    self.high_bid_tick = INVALID_MIN;
                     self.low_bid_tick = INVALID_MAX;
                 }
+                self.restore_crossed_asks();
             }
             Side::Sell => {
                 if clear_upto_price.is_finite() {
                     let clear_upto = (clear_upto_price / self.tick_size).round() as i64;
-                    if self.best_ask_tick != INVALID_MAX {
-                        for t in self.best_ask_tick..(clear_upto + 1) {
-                            if self.ask_depth.contains_key(&t) {
+                    if self.low_ask_tick != INVALID_MAX {
+                        let end = clear_upto.min(self.high_ask_tick);
+                        if (end as i128 - self.low_ask_tick as i128)
+                            > (self.ask_depth.len() as i128 * 4)
+                        {
+                            self.ask_depth.retain(|&t, _| t > end);
+                        } else {
+                            for t in self.low_ask_tick..(end + 1) {
                                 self.ask_depth.remove(&t);
                             }
                         }
                     }
-                    self.best_ask_tick =
-                        depth_above(&self.ask_depth, clear_upto + 1, self.high_ask_tick);
+                    self.low_ask_tick =
+                        depth_above(&self.ask_depth, clear_upto, self.high_ask_tick);
+                    if self.low_ask_tick == INVALID_MAX {
+                        self.high_ask_tick = INVALID_MIN;
+                    }
+                    self.best_ask_tick = if self.low_ask_tick <= self.best_bid_tick {
+                        depth_above(&self.ask_depth, self.best_bid_tick, self.high_ask_tick)
+                    } else {
+                        self.low_ask_tick
+                    };
                 } else {
                     self.ask_depth.clear();
                     self.best_ask_tick = INVALID_MAX;
-                }
-                if self.best_ask_tick == INVALID_MAX {
+                    self.low_ask_tick = INVALID_MAX;
                     self.high_ask_tick = INVALID_MIN;
                 }
+                self.restore_crossed_bids();
             }
             Side::None => {
                 self.bid_depth.clear();
@@ -242,6 +363,8 @@ impl L2MarketDepth for HashMapMarketDepth {
                 self.best_ask_tick = INVALID_MAX;
                 self.low_bid_tick = INVALID_MAX;
                 self.high_ask_tick = INVALID_MIN;
+                self.high_bid_tick = INVALID_MIN;
+                self.low_ask_tick = INVALID_MAX;
             }
             Side::Unsupported => {
                 unreachable!();
@@ -316,6 +439,8 @@ impl ApplySnapshot for HashMapMarketDepth {
         self.best_ask_tick = INVALID_MAX;
         self.low_bid_tick = INVALID_MAX;
         self.high_ask_tick = INVALID_MIN;
+        self.high_bid_tick = INVALID_MIN;
+        self.low_ask_tick = INVALID_MAX;
         self.bid_depth.clear();
         self.ask_depth.clear();
         for row_num in 0..data.len() {
@@ -325,10 +450,12 @@ impl ApplySnapshot for HashMapMarketDepth {
             let price_tick = (price / self.tick_size).round() as i64;
             if data[row_num].ev & BUY_EVENT == BUY_EVENT {
                 self.best_bid_tick = self.best_bid_tick.max(price_tick);
+                self.high_bid_tick = self.high_bid_tick.max(price_tick);
                 self.low_bid_tick = self.low_bid_tick.min(price_tick);
                 *self.bid_depth.entry(price_tick).or_insert(0f64) = qty;
             } else if data[row_num].ev & SELL_EVENT == SELL_EVENT {
                 self.best_ask_tick = self.best_ask_tick.min(price_tick);
+                self.low_ask_tick = self.low_ask_tick.min(price_tick);
                 self.high_ask_tick = self.high_ask_tick.max(price_tick);
                 *self.ask_depth.entry(price_tick).or_insert(0f64) = qty;
             }
@@ -403,14 +530,7 @@ impl L3MarketDepth for HashMapMarketDepth {
             timestamp,
         })?;
         let prev_best_tick = self.best_bid_tick;
-        if price_tick > self.best_bid_tick {
-            self.best_bid_tick = price_tick;
-            if self.best_bid_tick >= self.best_ask_tick {
-                self.best_ask_tick =
-                    depth_above(&self.ask_depth, self.best_bid_tick, self.high_ask_tick);
-            }
-        }
-        self.low_bid_tick = self.low_bid_tick.min(price_tick);
+        self.on_bid_added(price_tick);
         Ok((prev_best_tick, self.best_bid_tick))
     }
 
@@ -430,14 +550,7 @@ impl L3MarketDepth for HashMapMarketDepth {
             timestamp,
         })?;
         let prev_best_tick = self.best_ask_tick;
-        if price_tick < self.best_ask_tick {
-            self.best_ask_tick = price_tick;
-            if self.best_bid_tick >= self.best_ask_tick {
-                self.best_bid_tick =
-                    depth_below(&self.bid_depth, self.best_ask_tick, self.low_bid_tick);
-            }
-        }
-        self.high_ask_tick = self.high_ask_tick.max(price_tick);
+        self.on_ask_added(price_tick);
         Ok((prev_best_tick, self.best_ask_tick))
     }
 
@@ -457,13 +570,7 @@ impl L3MarketDepth for HashMapMarketDepth {
             *depth_qty -= order.qty;
             if (*depth_qty / self.lot_size).round() as i64 == 0 {
                 self.bid_depth.remove(&order.price_tick).unwrap();
-                if order.price_tick == self.best_bid_tick {
-                    self.best_bid_tick =
-                        depth_below(&self.bid_depth, self.best_bid_tick, self.low_bid_tick);
-                    if self.best_bid_tick == INVALID_MIN {
-                        self.low_bid_tick = INVALID_MAX
-                    }
-                }
+                self.on_bid_level_removed(order.price_tick);
             }
             Ok((Side::Buy, prev_best_tick, self.best_bid_tick))
         } else {
@@ -473,13 +580,7 @@ impl L3MarketDepth for HashMapMarketDepth {
             *depth_qty -= order.qty;
             if (*depth_qty / self.lot_size).round() as i64 == 0 {
                 self.ask_depth.remove(&order.price_tick).unwrap();
-                if order.price_tick == self.best_ask_tick {
-                    self.best_ask_tick =
-                        depth_above(&self.ask_depth, self.best_ask_tick, self.high_ask_tick);
-                    if self.best_ask_tick == INVALID_MAX {
-                        self.high_ask_tick = INVALID_MIN
-                    }
-                }
+                self.on_ask_level_removed(order.price_tick);
             }
             Ok((Side::Sell, prev_best_tick, self.best_ask_tick))
         }
@@ -500,17 +601,12 @@ impl L3MarketDepth for HashMapMarketDepth {
             let prev_best_tick = self.best_bid_tick;
             let price_tick = (px / self.tick_size).round() as i64;
             if price_tick != order.price_tick {
-                let depth_qty = self.bid_depth.get_mut(&order.price_tick).unwrap();
+                let prev_order_price_tick = order.price_tick;
+                let depth_qty = self.bid_depth.get_mut(&prev_order_price_tick).unwrap();
                 *depth_qty -= order.qty;
-                if (*depth_qty / self.lot_size).round() as i64 == 0 {
-                    self.bid_depth.remove(&order.price_tick).unwrap();
-                    if order.price_tick == self.best_bid_tick {
-                        self.best_bid_tick =
-                            depth_below(&self.bid_depth, self.best_bid_tick, self.low_bid_tick);
-                        if self.best_bid_tick == INVALID_MIN {
-                            self.low_bid_tick = INVALID_MAX
-                        }
-                    }
+                let removed = (*depth_qty / self.lot_size).round() as i64 == 0;
+                if removed {
+                    self.bid_depth.remove(&prev_order_price_tick).unwrap();
                 }
 
                 order.price_tick = price_tick;
@@ -519,14 +615,10 @@ impl L3MarketDepth for HashMapMarketDepth {
 
                 *self.bid_depth.entry(order.price_tick).or_insert(0.0) += order.qty;
 
-                if price_tick > self.best_bid_tick {
-                    self.best_bid_tick = price_tick;
-                    if self.best_bid_tick >= self.best_ask_tick {
-                        self.best_ask_tick =
-                            depth_above(&self.ask_depth, self.best_bid_tick, self.high_ask_tick);
-                    }
+                if removed {
+                    self.on_bid_level_removed(prev_order_price_tick);
                 }
-                self.low_bid_tick = self.low_bid_tick.min(price_tick);
+                self.on_bid_added(price_tick);
                 Ok((Side::Buy, prev_best_tick, self.best_bid_tick))
             } else {
                 let depth_qty = self.bid_depth.get_mut(&order.price_tick).unwrap();
@@ -538,17 +630,12 @@ impl L3MarketDepth for HashMapMarketDepth {
             let prev_best_tick = self.best_ask_tick;
             let price_tick = (px / self.tick_size).round() as i64;
             if price_tick != order.price_tick {
-                let depth_qty = self.ask_depth.get_mut(&order.price_tick).unwrap();
+                let prev_order_price_tick = order.price_tick;
+                let depth_qty = self.ask_depth.get_mut(&prev_order_price_tick).unwrap();
                 *depth_qty -= order.qty;
-                if (*depth_qty / self.lot_size).round() as i64 == 0 {
-                    self.ask_depth.remove(&order.price_tick).unwrap();
-                    if order.price_tick == self.best_ask_tick {
-                        self.best_ask_tick =
-                            depth_above(&self.ask_depth, self.best_ask_tick, self.high_ask_tick);
-                        if self.best_ask_tick == INVALID_MAX {
-                            self.high_ask_tick = INVALID_MIN
-                        }
-                    }
+                let removed = (*depth_qty / self.lot_size).round() as i64 == 0;
+                if removed {
+                    self.ask_depth.remove(&prev_order_price_tick).unwrap();
                 }
 
                 order.price_tick = price_tick;
@@ -557,14 +644,10 @@ impl L3MarketDepth for HashMapMarketDepth {
 
                 *self.ask_depth.entry(order.price_tick).or_insert(0.0) += order.qty;
 
-                if price_tick < self.best_ask_tick {
-                    self.best_ask_tick = price_tick;
-                    if self.best_bid_tick >= self.best_ask_tick {
-                        self.best_bid_tick =
-                            depth_below(&self.bid_depth, self.best_ask_tick, self.low_bid_tick);
-                    }
+                if removed {
+                    self.on_ask_level_removed(prev_order_price_tick);
                 }
-                self.high_ask_tick = self.high_ask_tick.max(price_tick);
+                self.on_ask_added(price_tick);
                 Ok((Side::Sell, prev_best_tick, self.best_ask_tick))
             } else {
                 let depth_qty = self.ask_depth.get_mut(&order.price_tick).unwrap();
@@ -842,5 +925,84 @@ mod tests {
         assert_eq!(depth.best_ask_tick(), 5001);
         assert_eq_qty!(depth.ask_qty_at_tick(4981), 0.0, lot_size);
         assert_eq_qty!(depth.ask_qty_at_tick(5002), 0.002, lot_size);
+    }
+
+    #[test]
+    fn test_l3_crossing_add_modify_delete_restores_bbo() {
+        let lot_size = 1.0;
+        let mut depth = HashMapMarketDepth::new(0.25, lot_size);
+
+        // Resting book: bid 99.75, asks 100.00 and 100.25.
+        depth.add_buy_order(1, 99.75, 5.0, 1).unwrap();
+        depth.add_sell_order(2, 100.00, 5.0, 2).unwrap();
+        depth.add_sell_order(3, 100.25, 5.0, 3).unwrap();
+
+        // Crossing buy at 100.25 hides asks.
+        depth.add_buy_order(4, 100.25, 2.0, 4).unwrap();
+        assert_eq!(depth.best_bid_tick(), 401);
+        assert_eq!(depth.best_ask_tick(), INVALID_MAX);
+
+        // Cancel ask at 100.00, then cancel crossing buy: ask 100.25 must reappear.
+        depth.delete_order(2, 5).unwrap();
+        depth.delete_order(4, 6).unwrap();
+        assert_eq!(depth.best_bid_tick(), 399);
+        assert_eq!(depth.best_ask_tick(), 401);
+        assert_eq!(depth.best_ask_qty(), 5.0);
+
+        // Crossing via modify_order, then modifying back down also restores ask.
+        depth.add_buy_order(5, 99.50, 1.0, 7).unwrap();
+        depth.modify_order(5, 100.25, 1.0, 8).unwrap();
+        assert_eq!(depth.best_bid_tick(), 401);
+        assert_eq!(depth.best_ask_tick(), INVALID_MAX);
+        depth.modify_order(5, 99.50, 1.0, 9).unwrap();
+        assert_eq!(depth.best_bid_tick(), 399);
+        assert_eq!(depth.best_ask_tick(), 401);
+
+        // Symmetric sell crossing hides bids, and deleting crossing sell restores them.
+        depth.add_sell_order(6, 99.75, 2.0, 10).unwrap();
+        assert_eq!(depth.best_ask_tick(), 399);
+        assert_eq!(depth.best_bid_tick(), 398);
+        depth.delete_order(6, 11).unwrap();
+        assert_eq!(depth.best_ask_tick(), 401);
+        assert_eq!(depth.best_bid_tick(), 399);
+
+        // Deleting all remaining bids after crossing restores asks even when best_bid_tick == INVALID_MIN.
+        depth.add_buy_order(7, 100.50, 1.0, 12).unwrap();
+        assert_eq!(depth.best_ask_tick(), INVALID_MAX);
+        depth.delete_order(1, 13).unwrap();
+        depth.delete_order(5, 14).unwrap();
+        depth.delete_order(7, 15).unwrap();
+        assert_eq!(depth.best_bid_tick(), INVALID_MIN);
+        assert_eq!(depth.best_ask_tick(), 401);
+    }
+
+    #[test]
+    fn test_l3_two_crossing_bids_uncrosses_only_after_last_delete() {
+        let lot_size = 1.0;
+        let mut depth = HashMapMarketDepth::new(0.25, lot_size);
+
+        depth.add_buy_order(1, 99.75, 5.0, 1).unwrap();
+        depth.add_sell_order(2, 100.00, 5.0, 2).unwrap();
+        depth.add_sell_order(3, 100.25, 5.0, 3).unwrap();
+
+        depth.add_buy_order(4, 100.25, 2.0, 4).unwrap();
+        depth.add_buy_order(5, 100.25, 3.0, 5).unwrap();
+        assert_eq!(depth.best_bid_tick(), 401);
+        assert_eq!(depth.best_ask_tick(), INVALID_MAX);
+
+        depth.delete_order(2, 6).unwrap();
+        assert_eq!(depth.best_bid_tick(), 401);
+        assert_eq!(depth.best_ask_tick(), INVALID_MAX);
+
+        // One crossing bid still remains at 100.25, so the 100.25 ask must stay out of the BBO.
+        depth.delete_order(4, 7).unwrap();
+        assert_eq!(depth.best_bid_tick(), 401);
+        assert_eq!(depth.best_ask_tick(), INVALID_MAX);
+
+        // Removing the second crossing bid restores the resting 100.25 ask with all 5 lots.
+        depth.delete_order(5, 8).unwrap();
+        assert_eq!(depth.best_bid_tick(), 399);
+        assert_eq!(depth.best_ask_tick(), 401);
+        assert_eq!(depth.best_ask_qty(), 5.0);
     }
 }

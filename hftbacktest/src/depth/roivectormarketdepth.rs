@@ -22,6 +22,8 @@ pub struct ROIVectorMarketDepth {
     pub best_ask_tick: i64,
     pub low_bid_tick: i64,
     pub high_ask_tick: i64,
+    high_bid_tick: i64,
+    low_ask_tick: i64,
     pub roi_ub: i64,
     pub roi_lb: i64,
     pub orders: HashMap<OrderId, L3Order>,
@@ -75,9 +77,155 @@ impl ROIVectorMarketDepth {
             best_ask_tick: INVALID_MAX,
             low_bid_tick: INVALID_MAX,
             high_ask_tick: INVALID_MIN,
+            high_bid_tick: INVALID_MIN,
+            low_ask_tick: INVALID_MAX,
             roi_lb,
             roi_ub,
             orders: HashMap::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn restore_crossed_asks(&mut self) {
+        if self.low_ask_tick < self.best_ask_tick {
+            if self.low_ask_tick >= self.roi_lb
+                && self.low_ask_tick <= self.roi_ub
+                && self.low_ask_tick > self.best_bid_tick
+            {
+                self.best_ask_tick = self.low_ask_tick;
+            } else if self.high_ask_tick >= self.roi_lb && self.best_bid_tick >= self.roi_lb {
+                let upper = self.best_ask_tick.min(self.high_ask_tick);
+                self.best_ask_tick = depth_above(
+                    &self.ask_depth,
+                    self.best_bid_tick,
+                    upper,
+                    self.roi_lb,
+                    self.roi_ub,
+                );
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn restore_crossed_bids(&mut self) {
+        if self.high_bid_tick > self.best_bid_tick {
+            if self.high_bid_tick >= self.roi_lb
+                && self.high_bid_tick <= self.roi_ub
+                && self.high_bid_tick < self.best_ask_tick
+            {
+                self.best_bid_tick = self.high_bid_tick;
+            } else if self.low_bid_tick <= self.roi_ub && self.best_ask_tick <= self.roi_ub {
+                let lower = self.best_bid_tick.max(self.low_bid_tick);
+                self.best_bid_tick = depth_below(
+                    &self.bid_depth,
+                    self.best_ask_tick,
+                    lower,
+                    self.roi_lb,
+                    self.roi_ub,
+                );
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn on_bid_added(&mut self, price_tick: i64, in_roi: bool) {
+        if in_roi {
+            self.high_bid_tick = self.high_bid_tick.max(price_tick);
+        }
+        if price_tick > self.best_bid_tick {
+            self.best_bid_tick = price_tick;
+            if self.best_bid_tick >= self.best_ask_tick {
+                self.best_ask_tick = depth_above(
+                    &self.ask_depth,
+                    self.best_bid_tick,
+                    self.high_ask_tick,
+                    self.roi_lb,
+                    self.roi_ub,
+                );
+                self.restore_crossed_bids();
+            }
+        }
+        self.low_bid_tick = self.low_bid_tick.min(price_tick);
+    }
+
+    #[inline(always)]
+    fn on_ask_added(&mut self, price_tick: i64, in_roi: bool) {
+        if in_roi {
+            self.low_ask_tick = self.low_ask_tick.min(price_tick);
+        }
+        if price_tick < self.best_ask_tick {
+            self.best_ask_tick = price_tick;
+            if self.best_bid_tick >= self.best_ask_tick {
+                self.best_bid_tick = depth_below(
+                    &self.bid_depth,
+                    self.best_ask_tick,
+                    self.low_bid_tick,
+                    self.roi_lb,
+                    self.roi_ub,
+                );
+                self.restore_crossed_asks();
+            }
+        }
+        self.high_ask_tick = self.high_ask_tick.max(price_tick);
+    }
+
+    #[inline(always)]
+    fn on_bid_level_removed(&mut self, price_tick: i64) {
+        if price_tick == self.high_bid_tick {
+            self.high_bid_tick = depth_below(
+                &self.bid_depth,
+                self.high_bid_tick,
+                self.low_bid_tick,
+                self.roi_lb,
+                self.roi_ub,
+            );
+            if self.high_bid_tick == INVALID_MIN {
+                self.low_bid_tick = INVALID_MAX;
+            }
+        }
+        if price_tick == self.best_bid_tick {
+            self.best_bid_tick = if price_tick >= self.high_bid_tick {
+                self.high_bid_tick
+            } else {
+                depth_below(
+                    &self.bid_depth,
+                    self.best_bid_tick,
+                    self.low_bid_tick,
+                    self.roi_lb,
+                    self.roi_ub,
+                )
+            };
+            self.restore_crossed_asks();
+        }
+    }
+
+    #[inline(always)]
+    fn on_ask_level_removed(&mut self, price_tick: i64) {
+        if price_tick == self.low_ask_tick {
+            self.low_ask_tick = depth_above(
+                &self.ask_depth,
+                self.low_ask_tick,
+                self.high_ask_tick,
+                self.roi_lb,
+                self.roi_ub,
+            );
+            if self.low_ask_tick == INVALID_MAX {
+                self.high_ask_tick = INVALID_MIN;
+            }
+        }
+        if price_tick == self.best_ask_tick {
+            self.best_ask_tick = if price_tick <= self.low_ask_tick {
+                self.low_ask_tick
+            } else {
+                depth_above(
+                    &self.ask_depth,
+                    self.best_ask_tick,
+                    self.high_ask_tick,
+                    self.roi_lb,
+                    self.roi_ub,
+                )
+            };
+            self.restore_crossed_bids();
         }
     }
 
@@ -166,32 +314,9 @@ impl L2MarketDepth for ROIVectorMarketDepth {
         }
 
         if qty_lot == 0 {
-            if price_tick == self.best_bid_tick {
-                self.best_bid_tick = depth_below(
-                    &self.bid_depth,
-                    self.best_bid_tick,
-                    self.low_bid_tick,
-                    self.roi_lb,
-                    self.roi_ub,
-                );
-                if self.best_bid_tick == INVALID_MIN {
-                    self.low_bid_tick = INVALID_MAX
-                }
-            }
+            self.on_bid_level_removed(price_tick);
         } else {
-            if price_tick > self.best_bid_tick {
-                self.best_bid_tick = price_tick;
-                if self.best_bid_tick >= self.best_ask_tick {
-                    self.best_ask_tick = depth_above(
-                        &self.ask_depth,
-                        self.best_bid_tick,
-                        self.high_ask_tick,
-                        self.roi_lb,
-                        self.roi_ub,
-                    );
-                }
-            }
-            self.low_bid_tick = self.low_bid_tick.min(price_tick);
+            self.on_bid_added(price_tick, true);
         }
         (
             price_tick,
@@ -233,32 +358,9 @@ impl L2MarketDepth for ROIVectorMarketDepth {
         }
 
         if qty_lot == 0 {
-            if price_tick == self.best_ask_tick {
-                self.best_ask_tick = depth_above(
-                    &self.ask_depth,
-                    self.best_ask_tick,
-                    self.high_ask_tick,
-                    self.roi_lb,
-                    self.roi_ub,
-                );
-                if self.best_ask_tick == INVALID_MAX {
-                    self.high_ask_tick = INVALID_MIN
-                }
-            }
+            self.on_ask_level_removed(price_tick);
         } else {
-            if price_tick < self.best_ask_tick {
-                self.best_ask_tick = price_tick;
-                if self.best_bid_tick >= self.best_ask_tick {
-                    self.best_bid_tick = depth_below(
-                        &self.bid_depth,
-                        self.best_ask_tick,
-                        self.low_bid_tick,
-                        self.roi_lb,
-                        self.roi_ub,
-                    );
-                }
-            }
-            self.high_ask_tick = self.high_ask_tick.max(price_tick);
+            self.on_ask_added(price_tick, true);
         }
         (
             price_tick,
@@ -303,13 +405,16 @@ impl L2MarketDepth for ROIVectorMarketDepth {
                         self.roi_lb,
                         self.roi_ub,
                     );
+                    self.high_bid_tick = self.best_bid_tick;
                 } else {
                     self.bid_depth.iter_mut().for_each(|q| *q = 0.0);
                     self.best_bid_tick = INVALID_MIN;
+                    self.high_bid_tick = INVALID_MIN;
                 }
                 if self.best_bid_tick == INVALID_MIN {
                     self.low_bid_tick = INVALID_MAX;
                 }
+                self.restore_crossed_asks();
             }
             Side::Sell => {
                 if clear_upto_price.is_finite() {
@@ -342,13 +447,16 @@ impl L2MarketDepth for ROIVectorMarketDepth {
                         self.roi_lb,
                         self.roi_ub,
                     );
+                    self.low_ask_tick = self.best_ask_tick;
                 } else {
                     self.ask_depth.iter_mut().for_each(|q| *q = 0.0);
                     self.best_ask_tick = INVALID_MAX;
+                    self.low_ask_tick = INVALID_MAX;
                 }
                 if self.best_ask_tick == INVALID_MAX {
                     self.high_ask_tick = INVALID_MIN;
                 }
+                self.restore_crossed_bids();
             }
             Side::None => {
                 self.bid_depth.iter_mut().for_each(|q| *q = 0.0);
@@ -357,6 +465,8 @@ impl L2MarketDepth for ROIVectorMarketDepth {
                 self.best_ask_tick = INVALID_MAX;
                 self.low_bid_tick = INVALID_MAX;
                 self.high_ask_tick = INVALID_MIN;
+                self.high_bid_tick = INVALID_MIN;
+                self.low_ask_tick = INVALID_MAX;
             }
             Side::Unsupported => {
                 unreachable!();
@@ -467,6 +577,8 @@ impl ApplySnapshot for ROIVectorMarketDepth {
         self.best_ask_tick = INVALID_MAX;
         self.low_bid_tick = INVALID_MAX;
         self.high_ask_tick = INVALID_MIN;
+        self.high_bid_tick = INVALID_MIN;
+        self.low_ask_tick = INVALID_MAX;
         for qty in &mut self.bid_depth {
             *qty = 0.0;
         }
@@ -483,6 +595,7 @@ impl ApplySnapshot for ROIVectorMarketDepth {
             }
             if data[row_num].ev & BUY_EVENT == BUY_EVENT {
                 self.best_bid_tick = self.best_bid_tick.max(price_tick);
+                self.high_bid_tick = self.high_bid_tick.max(price_tick);
                 self.low_bid_tick = self.low_bid_tick.min(price_tick);
                 let t = (price_tick - self.roi_lb) as usize;
                 unsafe {
@@ -490,6 +603,7 @@ impl ApplySnapshot for ROIVectorMarketDepth {
                 }
             } else if data[row_num].ev & SELL_EVENT == SELL_EVENT {
                 self.best_ask_tick = self.best_ask_tick.min(price_tick);
+                self.low_ask_tick = self.low_ask_tick.min(price_tick);
                 self.high_ask_tick = self.high_ask_tick.max(price_tick);
                 let t = (price_tick - self.roi_lb) as usize;
                 unsafe {
@@ -523,19 +637,8 @@ impl L3MarketDepth for ROIVectorMarketDepth {
             timestamp,
         })?;
         let prev_best_tick = self.best_bid_tick;
-        if price_tick > self.best_bid_tick {
-            self.best_bid_tick = price_tick;
-            if self.best_bid_tick >= self.best_ask_tick {
-                self.best_ask_tick = depth_above(
-                    &self.ask_depth,
-                    self.best_bid_tick,
-                    self.high_ask_tick,
-                    self.roi_lb,
-                    self.roi_ub,
-                );
-            }
-        }
-        self.low_bid_tick = self.low_bid_tick.min(price_tick);
+        let in_roi = !(price_tick < self.roi_lb || price_tick > self.roi_ub);
+        self.on_bid_added(price_tick, in_roi);
         Ok((prev_best_tick, self.best_bid_tick))
     }
 
@@ -555,19 +658,8 @@ impl L3MarketDepth for ROIVectorMarketDepth {
             timestamp,
         })?;
         let prev_best_tick = self.best_ask_tick;
-        if price_tick < self.best_ask_tick {
-            self.best_ask_tick = price_tick;
-            if self.best_bid_tick >= self.best_ask_tick {
-                self.best_bid_tick = depth_below(
-                    &self.bid_depth,
-                    self.best_ask_tick,
-                    self.low_bid_tick,
-                    self.roi_lb,
-                    self.roi_ub,
-                );
-            }
-        }
-        self.high_ask_tick = self.high_ask_tick.max(price_tick);
+        let in_roi = !(price_tick < self.roi_lb || price_tick > self.roi_ub);
+        self.on_ask_added(price_tick, in_roi);
         Ok((prev_best_tick, self.best_ask_tick))
     }
 
@@ -589,18 +681,7 @@ impl L3MarketDepth for ROIVectorMarketDepth {
                 *depth_qty -= order.qty;
                 if (*depth_qty / self.lot_size).round() as i64 == 0 {
                     *depth_qty = 0.0;
-                    if order.price_tick == self.best_bid_tick {
-                        self.best_bid_tick = depth_below(
-                            &self.bid_depth,
-                            self.best_bid_tick,
-                            self.low_bid_tick,
-                            self.roi_lb,
-                            self.roi_ub,
-                        );
-                        if self.best_bid_tick == INVALID_MIN {
-                            self.low_bid_tick = INVALID_MAX
-                        }
-                    }
+                    self.on_bid_level_removed(order.price_tick);
                 }
             }
             Ok((Side::Buy, prev_best_tick, self.best_bid_tick))
@@ -613,18 +694,7 @@ impl L3MarketDepth for ROIVectorMarketDepth {
                 *depth_qty -= order.qty;
                 if (*depth_qty / self.lot_size).round() as i64 == 0 {
                     *depth_qty = 0.0;
-                    if order.price_tick == self.best_ask_tick {
-                        self.best_ask_tick = depth_above(
-                            &self.ask_depth,
-                            self.best_ask_tick,
-                            self.high_ask_tick,
-                            self.roi_lb,
-                            self.roi_ub,
-                        );
-                        if self.best_ask_tick == INVALID_MAX {
-                            self.high_ask_tick = INVALID_MIN
-                        }
-                    }
+                    self.on_ask_level_removed(order.price_tick);
                 }
             }
             Ok((Side::Sell, prev_best_tick, self.best_ask_tick))
@@ -646,24 +716,15 @@ impl L3MarketDepth for ROIVectorMarketDepth {
             let prev_best_tick = self.best_bid_tick;
             let price_tick = (px / self.tick_size).round() as i64;
             if price_tick != order.price_tick {
-                if !(order.price_tick < self.roi_lb || order.price_tick > self.roi_ub) {
-                    let t = (order.price_tick - self.roi_lb) as usize;
+                let prev_order_price_tick = order.price_tick;
+                let mut removed = false;
+                if !(prev_order_price_tick < self.roi_lb || prev_order_price_tick > self.roi_ub) {
+                    let t = (prev_order_price_tick - self.roi_lb) as usize;
                     let depth_qty = unsafe { self.bid_depth.get_unchecked_mut(t) };
                     *depth_qty -= order.qty;
                     if (*depth_qty / self.lot_size).round() as i64 == 0 {
                         *depth_qty = 0.0;
-                        if order.price_tick == self.best_bid_tick {
-                            self.best_bid_tick = depth_below(
-                                &self.bid_depth,
-                                self.best_bid_tick,
-                                self.low_bid_tick,
-                                self.roi_lb,
-                                self.roi_ub,
-                            );
-                            if self.best_bid_tick == INVALID_MIN {
-                                self.low_bid_tick = INVALID_MAX
-                            }
-                        }
+                        removed = true;
                     }
                 }
 
@@ -676,19 +737,12 @@ impl L3MarketDepth for ROIVectorMarketDepth {
                     let depth_qty = unsafe { self.bid_depth.get_unchecked_mut(t) };
                     *depth_qty += order.qty;
 
-                    if price_tick > self.best_bid_tick {
-                        self.best_bid_tick = price_tick;
-                        if self.best_bid_tick >= self.best_ask_tick {
-                            self.best_ask_tick = depth_above(
-                                &self.ask_depth,
-                                self.best_bid_tick,
-                                self.high_ask_tick,
-                                self.roi_lb,
-                                self.roi_ub,
-                            );
-                        }
+                    if removed {
+                        self.on_bid_level_removed(prev_order_price_tick);
                     }
-                    self.low_bid_tick = self.low_bid_tick.min(price_tick);
+                    self.on_bid_added(price_tick, true);
+                } else if removed {
+                    self.on_bid_level_removed(prev_order_price_tick);
                 }
                 Ok((Side::Buy, prev_best_tick, self.best_bid_tick))
             } else {
@@ -704,24 +758,15 @@ impl L3MarketDepth for ROIVectorMarketDepth {
             let prev_best_tick = self.best_ask_tick;
             let price_tick = (px / self.tick_size).round() as i64;
             if price_tick != order.price_tick {
-                if !(order.price_tick < self.roi_lb || order.price_tick > self.roi_ub) {
-                    let t = (order.price_tick - self.roi_lb) as usize;
+                let prev_order_price_tick = order.price_tick;
+                let mut removed = false;
+                if !(prev_order_price_tick < self.roi_lb || prev_order_price_tick > self.roi_ub) {
+                    let t = (prev_order_price_tick - self.roi_lb) as usize;
                     let depth_qty = unsafe { self.ask_depth.get_unchecked_mut(t) };
                     *depth_qty -= order.qty;
                     if (*depth_qty / self.lot_size).round() as i64 == 0 {
                         *depth_qty = 0.0;
-                        if order.price_tick == self.best_ask_tick {
-                            self.best_ask_tick = depth_above(
-                                &self.ask_depth,
-                                self.best_ask_tick,
-                                self.high_ask_tick,
-                                self.roi_lb,
-                                self.roi_ub,
-                            );
-                            if self.best_ask_tick == INVALID_MAX {
-                                self.high_ask_tick = INVALID_MIN
-                            }
-                        }
+                        removed = true;
                     }
                 }
 
@@ -734,19 +779,12 @@ impl L3MarketDepth for ROIVectorMarketDepth {
                     let depth_qty = unsafe { self.ask_depth.get_unchecked_mut(t) };
                     *depth_qty += order.qty;
 
-                    if price_tick < self.best_ask_tick {
-                        self.best_ask_tick = price_tick;
-                        if self.best_bid_tick >= self.best_ask_tick {
-                            self.best_bid_tick = depth_below(
-                                &self.bid_depth,
-                                self.best_ask_tick,
-                                self.low_bid_tick,
-                                self.roi_lb,
-                                self.roi_ub,
-                            );
-                        }
+                    if removed {
+                        self.on_ask_level_removed(prev_order_price_tick);
                     }
-                    self.high_ask_tick = self.high_ask_tick.max(price_tick);
+                    self.on_ask_added(price_tick, true);
+                } else if removed {
+                    self.on_ask_level_removed(prev_order_price_tick);
                 }
                 Ok((Side::Sell, prev_best_tick, self.best_ask_tick))
             } else {
@@ -1028,5 +1066,70 @@ mod tests {
         assert_eq!(depth.best_ask_tick(), 5001);
         assert_eq_qty!(depth.ask_qty_at_tick(4981), 0.0, lot_size);
         assert_eq_qty!(depth.ask_qty_at_tick(5002), 0.002, lot_size);
+    }
+
+    #[test]
+    fn test_l3_crossing_add_modify_delete_restores_bbo() {
+        let lot_size = 1.0;
+        let mut depth = ROIVectorMarketDepth::new(0.25, lot_size, 95.0, 105.0);
+
+        depth.add_buy_order(1, 99.75, 5.0, 1).unwrap();
+        depth.add_sell_order(2, 100.00, 5.0, 2).unwrap();
+        depth.add_sell_order(3, 100.25, 5.0, 3).unwrap();
+
+        depth.add_buy_order(4, 100.25, 2.0, 4).unwrap();
+        assert_eq!(depth.best_bid_tick(), 401);
+        assert_eq!(depth.best_ask_tick(), INVALID_MAX);
+
+        depth.delete_order(2, 5).unwrap();
+        depth.delete_order(4, 6).unwrap();
+        assert_eq!(depth.best_bid_tick(), 399);
+        assert_eq!(depth.best_ask_tick(), 401);
+        assert_eq!(depth.best_ask_qty(), 5.0);
+
+        depth.add_buy_order(5, 99.50, 1.0, 7).unwrap();
+        depth.modify_order(5, 100.25, 1.0, 8).unwrap();
+        assert_eq!(depth.best_bid_tick(), 401);
+        assert_eq!(depth.best_ask_tick(), INVALID_MAX);
+        depth.modify_order(5, 99.50, 1.0, 9).unwrap();
+        assert_eq!(depth.best_bid_tick(), 399);
+        assert_eq!(depth.best_ask_tick(), 401);
+
+        depth.add_sell_order(6, 99.75, 2.0, 10).unwrap();
+        assert_eq!(depth.best_ask_tick(), 399);
+        assert_eq!(depth.best_bid_tick(), 398);
+        depth.delete_order(6, 11).unwrap();
+        assert_eq!(depth.best_ask_tick(), 401);
+        assert_eq!(depth.best_bid_tick(), 399);
+    }
+
+    #[test]
+    fn test_l3_two_crossing_bids_uncrosses_only_after_last_delete() {
+        let lot_size = 1.0;
+        let mut depth = ROIVectorMarketDepth::new(0.25, lot_size, 95.0, 105.0);
+
+        depth.add_buy_order(1, 99.75, 5.0, 1).unwrap();
+        depth.add_sell_order(2, 100.00, 5.0, 2).unwrap();
+        depth.add_sell_order(3, 100.25, 5.0, 3).unwrap();
+
+        depth.add_buy_order(4, 100.25, 2.0, 4).unwrap();
+        depth.add_buy_order(5, 100.25, 3.0, 5).unwrap();
+        assert_eq!(depth.best_bid_tick(), 401);
+        assert_eq!(depth.best_ask_tick(), INVALID_MAX);
+
+        depth.delete_order(2, 6).unwrap();
+        assert_eq!(depth.best_bid_tick(), 401);
+        assert_eq!(depth.best_ask_tick(), INVALID_MAX);
+
+        // One crossing bid still remains at 100.25, so the 100.25 ask must stay out of the BBO.
+        depth.delete_order(4, 7).unwrap();
+        assert_eq!(depth.best_bid_tick(), 401);
+        assert_eq!(depth.best_ask_tick(), INVALID_MAX);
+
+        // Removing the second crossing bid restores the resting 100.25 ask with all 5 lots.
+        depth.delete_order(5, 8).unwrap();
+        assert_eq!(depth.best_bid_tick(), 399);
+        assert_eq!(depth.best_ask_tick(), 401);
+        assert_eq!(depth.best_ask_qty(), 5.0);
     }
 }
