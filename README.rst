@@ -128,7 +128,7 @@ Get a glimpse of what backtesting with hftbacktest looks like with these code sn
             order_qty = np.round(notional_qty / mid_price / lot_size) * lot_size
 
             # Elapses a process time.
-            if not hbt.elapse(1_000_000) != 0:
+            if hbt.elapse(1_000_000) != 0:
                 return False
 
             last_order_id = -1
