@@ -1,11 +1,17 @@
 JIT Compilation Overhead
 ========================
 
-HftBacktest takes advantage of Numba's capabilities, relying on Numba JIT'ed classes. As a result, importing
-HftBacktest requires JIT compilation, which may take a few seconds. Additionally, the strategy function needs to be
-JIT'ed' for performant backtesting, which also takes time to compile. Although this may not be significant when
-backtesting for multiple days, it can still be bothersome. To minimize this overhead, you can consider using Numba's
-``cache`` feature. See the example below.
+HftBacktest uses Numba to compile strategies. Compiling a strategy can take longer than
+running a short backtest. Numba can cache numerical functions between runs, but a function
+that calls native code through a pointer, such as the backtest loop below, may trigger a
+``Cannot cache compiled function`` warning.
+
+Keep the backtest loop under ``@njit`` and use ``@njit(cache=True)`` for calculations that
+take ordinary inputs such as bid and ask quantities. Only the calculation is cached.
+The loop still needs to compile in each new process.
+
+Save this example in a Python file so Numba can locate its cache. The example assumes
+the data files listed below are available and timestamps are in nanoseconds.
 
 .. code-block:: python
 
@@ -13,10 +19,20 @@ backtesting for multiple days, it can still be bothersome. To minimize this over
     # May take a few seconds
     from hftbacktest import BacktestAsset, HashMapMarketDepthBacktest
 
-    # Enables caching feature
     @njit(cache=True)
-    def algo(arguments, hbt):
-        # your algo implementation.
+    def imbalance(bid_qty, ask_qty):
+        total = bid_qty + ask_qty
+        return (bid_qty - ask_qty) / total if total > 0 else 0.0
+
+    @njit
+    def algo(hbt, interval):
+        depth = hbt.depth(0)
+        steps = 0
+        total = 0.0
+        while hbt.elapse(interval) == 0:
+            total += imbalance(depth.best_bid_qty, depth.best_ask_qty)
+            steps += 1
+        return total / steps if steps else 0.0
 
     asset = (
         BacktestAsset()
@@ -44,5 +60,8 @@ backtesting for multiple days, it can still be bothersome. To minimize this over
     )
 
     hbt = HashMapMarketDepthBacktest([asset])
-    algo(arguments, hbt)
+    try:
+        print(algo(hbt, 1_000_000_000))  # Advance one second at a time.
+    finally:
+        hbt.close()
 
